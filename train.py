@@ -17,6 +17,7 @@ from torch.utils.tensorboard import SummaryWriter
 
 from models.deepseek.modeling_deepseek import DeepseekV3ForCausalLM
 from models.deepseek.configuration_deepseek import DeepseekV3Config
+from models.deepseek.generation_deepseek import DeepseekV3GenerationConfig
 
 # Logging config
 logging.basicConfig(
@@ -58,10 +59,53 @@ class TextDataset(Dataset):
 def save_model(model, tokenizer, output_dir, step, optimizer, scheduler, best_loss, generation_config, is_best=False):
     logger.info(f"📂 Saving model checkpoint at step {step} to {output_dir}...")
     os.makedirs(output_dir, exist_ok=True)
+    
+    # Save model
     model_to_save = model.module if hasattr(model, 'module') else model
     model_to_save.save_pretrained(output_dir)
+    
+    # Save tokenizer
     tokenizer.save_pretrained(output_dir)
+    
+    # Save generation config
     generation_config.save_pretrained(output_dir)
+    
+    # Save model configuration with additional metadata
+    config = model_to_save.config
+    config_dict = {
+        "_name_or_path": output_dir,
+        "architectures": ["LlamaForCausalLM"],
+        "attention_bias": config.attention_bias,
+        "attention_dropout": config.attention_dropout,
+        "bos_token_id": config.bos_token_id,
+        "eos_token_id": config.eos_token_id,
+        "head_dim": config.head_dim,
+        "hidden_act": config.hidden_act,
+        "hidden_size": config.hidden_size,
+        "initializer_range": config.initializer_range,
+        "intermediate_size": config.intermediate_size,
+        "max_position_embeddings": config.max_position_embeddings,
+        "mlp_bias": False,
+        "model_type": "llama",
+        "num_attention_heads": config.num_attention_heads,
+        "num_hidden_layers": config.num_hidden_layers,
+        "num_key_value_heads": config.num_attention_heads,
+        "pad_token_id": config.pad_token_id,
+        "pretraining_tp": config.pretraining_tp,
+        "rms_norm_eps": config.rms_norm_eps,
+        "rope_scaling": None,
+        "rope_theta": config.rope_theta,
+        "tie_word_embeddings": config.tie_word_embeddings,
+        "torch_dtype": config.torch_dtype,
+        "transformers_version": config.transformers_version,
+        "use_cache": config.use_cache,
+        "vocab_size": config.vocab_size
+    }
+    
+    with open(os.path.join(output_dir, "config.json"), "w") as f:
+        json.dump(config_dict, f, indent=2)
+    
+    # Save training state
     state = {
         'step': step,
         'model_state_dict': model_to_save.state_dict(),
@@ -70,11 +114,12 @@ def save_model(model, tokenizer, output_dir, step, optimizer, scheduler, best_lo
         'best_loss': best_loss
     }
     torch.save(state, os.path.join(output_dir, 'training_state.pt'))
+    
     if is_best:
         best_model_dir = os.path.join(os.path.dirname(output_dir), 'best_model')
-        if os.path.exists(best_model_dir):
-            os.unlink(best_model_dir)
-        os.symlink(os.path.basename(output_dir), best_model_dir)
+        os.makedirs(best_model_dir, exist_ok=True)
+        model_to_save.save_pretrained(best_model_dir)
+        tokenizer.save_pretrained(best_model_dir)
     logger.info("✅ Checkpoint saved.")
 
 def train(args):
@@ -89,34 +134,51 @@ def train(args):
     logger.info(f"✅ Tokenizer loaded in {time.time() - start:.2f}s.")
 
     logger.info("🧠 Initializing model...")
+    
+    # Get vocabulary size from tokenizer
+    vocab_size = len(tokenizer)
+    
     config = DeepseekV3Config(
         vocab_size=vocab_size,
-        hidden_size=768,
-        num_hidden_layers=4,
-        num_attention_heads=8,
-        intermediate_size=1536,
-        max_position_embeddings=256,
+        hidden_size=2048,  # Increased from 1024
+        num_hidden_layers=32,  # Increased from 24
+        num_attention_heads=32,  # Increased from 16
+        intermediate_size=4096,  # Increased from 2048
+        max_position_embeddings=4096,
         use_cache=False,
         gradient_checkpointing=True,
-        training=True
+        model_type="llama",
+        architectures=["LlamaForCausalLM"],
+        attention_bias=False,
+        attention_dropout=0.1,  # Increased from 0.0 for better regularization
+        bos_token_id=tokenizer.bos_token_id or 1,
+        eos_token_id=tokenizer.eos_token_id or 2,
+        pad_token_id=tokenizer.pad_token_id or (vocab_size - 1),
+        hidden_act="silu",
+        initializer_range=0.01,  # Reduced from 0.02 for better initialization
+        head_dim=64,
+        pretraining_tp=1,
+        rms_norm_eps=1e-06,
+        rope_theta=10000.0,
+        tie_word_embeddings=False,
+        torch_dtype="float16",
+        transformers_version="4.44.1",
+        num_key_value_heads=32  # Increased from 16
     )
+    
     model = DeepseekV3ForCausalLM(config)
+    
     model.gradient_checkpointing_enable()
+    
     model = model.half()
     model.train()
 
-    generation_config = GenerationConfig(
-        bos_token_id=tokenizer.bos_token_id or 0,
-        eos_token_id=tokenizer.eos_token_id or 1,
+    generation_config = DeepseekV3GenerationConfig(
+        bos_token_id=tokenizer.bos_token_id or 1,
+        eos_token_id=tokenizer.eos_token_id or 2,
         pad_token_id=tokenizer.pad_token_id or 0,
-        max_length=2048,
-        do_sample=True,
-        temperature=0.7,
-        top_p=0.9,
-        top_k=50,
-        repetition_penalty=1.1,
-        num_beams=1,
-        early_stopping=False
+        use_cache=False,
+        transformers_version="4.44.1"
     )
     model.generation_config = generation_config
 
