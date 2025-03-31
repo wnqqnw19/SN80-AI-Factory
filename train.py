@@ -1,3 +1,4 @@
+# unchanged imports and setup...
 import os
 import argparse
 import logging
@@ -32,14 +33,21 @@ class TextDataset(Dataset):
         self.block_size = block_size
         self.dataset = load_dataset(dataset_name, split="train", streaming=True)
         self.data = []
+        
         for example in self.dataset:
             text = example["text"]
             tokenized_text = tokenizer.encode(text)
+            vocab_size = tokenizer.vocab_size
+            tokenized_text = [min(max(token, 0), vocab_size - 1) for token in tokenized_text]
             for i in range(0, len(tokenized_text) - block_size + 1, block_size):
-                self.data.append(tokenized_text[i : i + block_size])
+                chunk = tokenized_text[i : i + block_size]
+                self.data.append(chunk)
             if len(self.data) > 100_000:
                 break
+        
         logger.info(f"✅ Loaded {len(self.data)} training examples in {time.time() - start:.2f}s.")
+        logger.info(f"Token ID range: {min([min(x) for x in self.data])} to {max([max(x) for x in self.data])}")
+        logger.info(f"Tokenizer vocab size: {vocab_size}")
 
     def __len__(self):
         return len(self.data)
@@ -76,23 +84,27 @@ def train(args):
     logger.info("🔤 Loading tokenizer...")
     start = time.time()
     tokenizer = AutoTokenizer.from_pretrained(args.tokenizer_name)
+    vocab_size = tokenizer.vocab_size
+    logger.info(f"Tokenizer vocabulary size: {vocab_size}")
     logger.info(f"✅ Tokenizer loaded in {time.time() - start:.2f}s.")
     
     logger.info("🧠 Initializing model...")
     start = time.time()
     config = DeepseekV3Config(
-        vocab_size=50257,
-        hidden_size=2048,
-        num_hidden_layers=16,
-        num_attention_heads=16,
-        intermediate_size=5120,
-        max_position_embeddings=2048,
-        use_cache=False  # Disable caching to save memory
+        vocab_size=vocab_size,
+        hidden_size=768,
+        num_hidden_layers=4,
+        num_attention_heads=8,
+        intermediate_size=1536,
+        max_position_embeddings=256,
+        use_cache=False,
+        gradient_checkpointing=True,
+        training=True
     )
     model = DeepseekV3ForCausalLM(config)
-    
-    # Enable gradient checkpointing after model initialization
     model.gradient_checkpointing_enable()
+    model = model.half()
+    model.train()
     
     generation_config = GenerationConfig(
         bos_token_id=tokenizer.bos_token_id or 0,
@@ -105,14 +117,18 @@ def train(args):
         top_k=50,
         repetition_penalty=1.1,
         num_beams=1,
-        early_stopping=True
+        early_stopping=False
     )
     model.generation_config = generation_config
-    
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     logger.info(f"🖥️ Using device: {device}")
-    model.to(device, dtype=torch.float16)
-    
+
+    if torch.cuda.device_count() > 1:
+        model = torch.nn.DataParallel(model)
+
+    model.to(device)
+
     logger.info("📦 Preparing dataset and dataloader...")
     start = time.time()
     train_dataset = TextDataset(tokenizer, args.train_file, args.block_size)
@@ -140,7 +156,6 @@ def train(args):
     )
     
     writer = SummaryWriter(log_dir=os.path.join(args.output_dir, "runs"))
-    model.train()
     scaler = torch.cuda.amp.GradScaler()
     global_step = 0
     best_loss = float("inf")
@@ -150,25 +165,46 @@ def train(args):
         logger.info(f"📚 Epoch {epoch + 1}/{args.num_epochs} started.")
         epoch_start = time.time()
         total_loss = 0
+
+        model.train()
         
         for step, batch in enumerate(train_dataloader):
             batch_start = time.time()
-            logger.debug(f"⚙️ Processing batch {step + 1}...")
+            torch.cuda.empty_cache()
             batch = batch.to(device)
-            
-            with torch.cuda.amp.autocast():
-                outputs = model(batch, labels=batch)
-                loss = outputs.loss
-            
-            scaler.scale(loss).backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
-            scaler.step(optimizer)
-            scaler.update()
-            optimizer.zero_grad()
-            scheduler.step()
+
+            if step % args.gradient_accumulation_steps == 0:
+                optimizer.zero_grad()
+
+            try:
+                with torch.amp.autocast('cuda'):
+                    was_training = model.training
+                    model.eval()
+                    with torch.set_grad_enabled(True):  # ensures gradients are tracked even in eval mode
+                        outputs = model(batch, labels=batch)
+                    model.train(was_training)
+                    
+                    loss = outputs.loss
+                    logger.info(f"Loss: {loss.item()}")
+                    scaled_loss = loss / args.gradient_accumulation_steps
+                    scaler.scale(scaled_loss).backward()
+
+                    if (step + 1) % args.gradient_accumulation_steps == 0:
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
+                        scaler.step(optimizer)
+                        scaler.update()
+                        scheduler.step()
+            except Exception as e:
+                logger.error(f"Error during forward pass: {str(e)}")
+                logger.error(f"Batch shape: {batch.shape}")
+                logger.error(f"Device memory usage: {torch.cuda.memory_allocated(device)/1e9:.2f}GB")
+                logger.error(f"Token IDs: {batch[0, :10].tolist()}")
+                logger.error(f"Min token value: {batch.min().item()}")
+                logger.error(f"Max token value: {batch.max().item()}")
+                raise
             
             total_loss += loss.item()
-            
+
             if (step + 1) % args.logging_steps == 0:
                 avg_loss = total_loss / args.logging_steps
                 logger.info(f"📉 Epoch {epoch+1} | Step {step+1} | Loss: {avg_loss:.4f} | Batch Time: {time.time() - batch_start:.2f}s")
@@ -176,17 +212,16 @@ def train(args):
                 total_loss = 0
             
             global_step += 1
-            
-            # Clear cache periodically to prevent memory issues
-            if step % 10 == 0:
+
+            if step % 5 == 0:
                 torch.cuda.empty_cache()
-        
+
         logger.info(f"✅ Epoch {epoch + 1} completed in {time.time() - epoch_start:.2f}s.")
         save_model(model, tokenizer, args.output_dir, global_step, optimizer, scheduler, best_loss, generation_config)
     
     writer.close()
     logger.info("🎉 Training finished. TensorBoard writer closed.")
-    
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model_name_or_path", type=str, default=None)
@@ -203,8 +238,9 @@ def main():
     parser.add_argument("--max_grad_norm", type=float, default=1.0)
     parser.add_argument("--logging_steps", type=int, default=10)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--gradient_accumulation_steps", type=int, default=1)
+    
     args = parser.parse_args()
-
     os.makedirs(args.output_dir, exist_ok=True)
     logger.info("📂 Output directory created. Starting training...")
     train(args)
