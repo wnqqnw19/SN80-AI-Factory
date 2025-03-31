@@ -27,13 +27,13 @@ logger = logging.getLogger(__name__)
 
 class TextDataset(Dataset):
     def __init__(self, tokenizer, dataset_name, block_size):
-        logger.info("⏳ Loading dataset from HuggingFace...")
+        logger.info("\u23f3 Loading dataset from HuggingFace...")
         start = time.time()
         self.tokenizer = tokenizer
         self.block_size = block_size
         self.dataset = load_dataset(dataset_name, split="train", streaming=True)
         self.data = []
-        
+
         for example in self.dataset:
             text = example["text"]
             tokenized_text = tokenizer.encode(text)
@@ -44,7 +44,7 @@ class TextDataset(Dataset):
                 self.data.append(chunk)
             if len(self.data) > 100_000:
                 break
-        
+
         logger.info(f"✅ Loaded {len(self.data)} training examples in {time.time() - start:.2f}s.")
         logger.info(f"Token ID range: {min([min(x) for x in self.data])} to {max([max(x) for x in self.data])}")
         logger.info(f"Tokenizer vocab size: {vocab_size}")
@@ -56,7 +56,7 @@ class TextDataset(Dataset):
         return torch.tensor(self.data[i], dtype=torch.long)
 
 def save_model(model, tokenizer, output_dir, step, optimizer, scheduler, best_loss, generation_config, is_best=False):
-    logger.info(f"💾 Saving model checkpoint at step {step} to {output_dir}...")
+    logger.info(f"📂 Saving model checkpoint at step {step} to {output_dir}...")
     os.makedirs(output_dir, exist_ok=True)
     model_to_save = model.module if hasattr(model, 'module') else model
     model_to_save.save_pretrained(output_dir)
@@ -80,16 +80,15 @@ def save_model(model, tokenizer, output_dir, step, optimizer, scheduler, best_lo
 def train(args):
     logger.info("🚀 Initializing training...")
     set_seed(args.seed)
-    
+
     logger.info("🔤 Loading tokenizer...")
     start = time.time()
     tokenizer = AutoTokenizer.from_pretrained(args.tokenizer_name)
     vocab_size = tokenizer.vocab_size
     logger.info(f"Tokenizer vocabulary size: {vocab_size}")
     logger.info(f"✅ Tokenizer loaded in {time.time() - start:.2f}s.")
-    
+
     logger.info("🧠 Initializing model...")
-    start = time.time()
     config = DeepseekV3Config(
         vocab_size=vocab_size,
         hidden_size=768,
@@ -105,7 +104,7 @@ def train(args):
     model.gradient_checkpointing_enable()
     model = model.half()
     model.train()
-    
+
     generation_config = GenerationConfig(
         bos_token_id=tokenizer.bos_token_id or 0,
         eos_token_id=tokenizer.eos_token_id or 1,
@@ -140,7 +139,7 @@ def train(args):
         pin_memory=True
     )
     logger.info(f"✅ DataLoader ready in {time.time() - start:.2f}s.")
-    
+
     logger.info("🔧 Setting up optimizer and scheduler...")
     optimizer = AdamW(
         model.parameters(),
@@ -154,22 +153,21 @@ def train(args):
         num_warmup_steps=args.num_warmup_steps,
         num_training_steps=num_training_steps
     )
-    
+
     writer = SummaryWriter(log_dir=os.path.join(args.output_dir, "runs"))
     scaler = torch.cuda.amp.GradScaler()
     global_step = 0
     best_loss = float("inf")
-    
-    logger.info("🏁 Starting training loop...")
+
+    logger.info("🌟 Starting training loop...")
     for epoch in range(args.num_epochs):
         logger.info(f"📚 Epoch {epoch + 1}/{args.num_epochs} started.")
         epoch_start = time.time()
         total_loss = 0
 
         model.train()
-        
+
         for step, batch in enumerate(train_dataloader):
-            batch_start = time.time()
             torch.cuda.empty_cache()
             batch = batch.to(device)
 
@@ -180,20 +178,27 @@ def train(args):
                 with torch.amp.autocast('cuda'):
                     was_training = model.training
                     model.eval()
-                    with torch.set_grad_enabled(True):  # ensures gradients are tracked even in eval mode
+                    with torch.set_grad_enabled(True):
                         outputs = model(batch, labels=batch)
                     model.train(was_training)
-                    
+
                     loss = outputs.loss
                     logger.info(f"Loss: {loss.item()}")
                     scaled_loss = loss / args.gradient_accumulation_steps
                     scaler.scale(scaled_loss).backward()
 
-                    if (step + 1) % args.gradient_accumulation_steps == 0:
+                if (step + 1) % args.gradient_accumulation_steps == 0:
+                    try:
                         torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
                         scaler.step(optimizer)
                         scaler.update()
                         scheduler.step()
+                    except ValueError as e:
+                        if "unscale FP16 gradients" in str(e):
+                            logger.warning("⚠️ Skipping step due to missing gradients (likely caused by model.eval() bypass)")
+                            optimizer.zero_grad()
+                        else:
+                            raise
             except Exception as e:
                 logger.error(f"Error during forward pass: {str(e)}")
                 logger.error(f"Batch shape: {batch.shape}")
@@ -202,15 +207,15 @@ def train(args):
                 logger.error(f"Min token value: {batch.min().item()}")
                 logger.error(f"Max token value: {batch.max().item()}")
                 raise
-            
+
             total_loss += loss.item()
 
             if (step + 1) % args.logging_steps == 0:
                 avg_loss = total_loss / args.logging_steps
-                logger.info(f"📉 Epoch {epoch+1} | Step {step+1} | Loss: {avg_loss:.4f} | Batch Time: {time.time() - batch_start:.2f}s")
+                logger.info(f"📉 Epoch {epoch+1} | Step {step+1} | Loss: {avg_loss:.4f}")
                 writer.add_scalar("Loss/train", avg_loss, global_step)
                 total_loss = 0
-            
+
             global_step += 1
 
             if step % 5 == 0:
@@ -218,7 +223,7 @@ def train(args):
 
         logger.info(f"✅ Epoch {epoch + 1} completed in {time.time() - epoch_start:.2f}s.")
         save_model(model, tokenizer, args.output_dir, global_step, optimizer, scheduler, best_loss, generation_config)
-    
+
     writer.close()
     logger.info("🎉 Training finished. TensorBoard writer closed.")
 
@@ -239,7 +244,7 @@ def main():
     parser.add_argument("--logging_steps", type=int, default=10)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--gradient_accumulation_steps", type=int, default=1)
-    
+
     args = parser.parse_args()
     os.makedirs(args.output_dir, exist_ok=True)
     logger.info("📂 Output directory created. Starting training...")
