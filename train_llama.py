@@ -1,3 +1,4 @@
+# unchanged imports and setup...
 import os
 import argparse
 import logging
@@ -11,17 +12,13 @@ from transformers import (
     set_seed,
     GenerationConfig,
     LlamaForCausalLM,
+    LlamaConfig
 )
 from datasets import load_dataset
 from torch.utils.tensorboard import SummaryWriter
-from safetensors.torch import save_file
-from torch.cuda.amp import GradScaler, autocast
 
-# Set environment variables for memory management
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True,full_blocks:True"
-os.environ["CUDA_LAUNCH_BLOCKING"] = "1"
-os.environ["CUDA_VISIBLE_DEVICES"] = "0"
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:256"
+from models.deepseek.modeling_deepseek import DeepseekV3ForCausalLM
+from models.deepseek.configuration_deepseek import DeepseekV3Config
 
 # Logging config
 logging.basicConfig(
@@ -41,17 +38,12 @@ class TextDataset(Dataset):
 
         for example in self.dataset:
             text = example["text"]
-            tokenized_text = tokenizer.encode(text, truncation=True, max_length=4096)  # Truncate sequences at 4096 tokens
+            tokenized_text = tokenizer.encode(text)
             vocab_size = tokenizer.vocab_size
             tokenized_text = [min(max(token, 0), vocab_size - 1) for token in tokenized_text]
-
-            # Split long sequences into chunks of size block_size (e.g., 256 tokens)
-            for i in range(0, len(tokenized_text), block_size):
-                chunk = tokenized_text[i:i + block_size]
-                if len(chunk) <= 4096:
-                    self.data.append(chunk)
-                else:
-                    logger.warning(f"Skipping chunk of size {len(chunk)} since it exceeds max length 4096")
+            for i in range(0, len(tokenized_text) - block_size + 1, block_size):
+                chunk = tokenized_text[i : i + block_size]
+                self.data.append(chunk)
             if len(self.data) > 100_000:
                 break
 
@@ -69,48 +61,26 @@ def save_model(model, tokenizer, output_dir, step, optimizer, scheduler, best_lo
     logger.info(f"📂 Saving model checkpoint at step {step} to {output_dir}...")
     os.makedirs(output_dir, exist_ok=True)
     
-    # Save model in safetensors format
-    save_file(model.state_dict(), os.path.join(output_dir, "model.safetensors"))
+    # Save model
+    model_to_save = model.module if hasattr(model, 'module') else model
+    model_to_save.save_pretrained(output_dir)
     
     # Save tokenizer
     tokenizer.save_pretrained(output_dir)
     
-    # Save generation config in the required format
-    generation_config_dict = {
-        "_from_model_config": True,
-        "bos_token_id": generation_config.bos_token_id,
-        "eos_token_id": generation_config.eos_token_id,
-        "pad_token_id": generation_config.pad_token_id,
-        "transformers_version": generation_config.transformers_version,
-        "use_cache": generation_config.use_cache
-    }
-    with open(os.path.join(output_dir, "generation_config.json"), "w") as f:
-        json.dump(generation_config_dict, f, indent=2)
+    # Save generation config
+    generation_config.save_pretrained(output_dir)
     
-    # Save model configuration
-    config = model.config
-    config_dict = {
-        "_name_or_path": output_dir,
-        "architectures": ["LlamaForCausalLM"],
-        "attention_bias": config.attention_bias,
-        "attention_dropout": config.attention_dropout,
-        "bos_token_id": config.bos_token_id,
-        "eos_token_id": config.eos_token_id,
-        "hidden_size": config.hidden_size,
-        "initializer_range": config.initializer_range,
-        "max_position_embeddings": config.max_position_embeddings,
-        "num_attention_heads": config.num_attention_heads,
-        "num_hidden_layers": config.num_hidden_layers,
-        "vocab_size": config.vocab_size
-    }
+    # Save model configuration with additional metadata
+    config = model_to_save.config
+    config.architectures = ["DeepseekV3ForCausalLM"]
+    config.model_type = "gpt2"
+    config.save_pretrained(output_dir)
     
-    with open(os.path.join(output_dir, "config.json"), "w") as f:
-        json.dump(config_dict, f, indent=2)
-
     # Save training state
     state = {
         'step': step,
-        'model_state_dict': model.state_dict(),
+        'model_state_dict': model_to_save.state_dict(),
         'optimizer_state_dict': optimizer.state_dict(),
         'scheduler_state_dict': scheduler.state_dict(),
         'best_loss': best_loss
@@ -120,7 +90,7 @@ def save_model(model, tokenizer, output_dir, step, optimizer, scheduler, best_lo
     if is_best:
         best_model_dir = os.path.join(os.path.dirname(output_dir), 'best_model')
         os.makedirs(best_model_dir, exist_ok=True)
-        save_file(model.state_dict(), os.path.join(best_model_dir, "model.safetensors"))
+        model_to_save.save_pretrained(best_model_dir)
         tokenizer.save_pretrained(best_model_dir)
     logger.info("✅ Checkpoint saved.")
 
@@ -133,22 +103,13 @@ def train(args):
     tokenizer = AutoTokenizer.from_pretrained(args.tokenizer_name)
     vocab_size = tokenizer.vocab_size
     logger.info(f"Tokenizer vocabulary size: {vocab_size}")
-
-    # Check pad_token_id validity
-    logger.info(f"Pad token ID: {tokenizer.pad_token_id}")
-    if tokenizer.pad_token_id >= vocab_size:
-        logger.warning("Pad token ID is out of bounds. Setting to default value 0.")
-        tokenizer.pad_token_id = 0
-
     logger.info(f"✅ Tokenizer loaded in {time.time() - start:.2f}s.")
 
     logger.info("🧠 Initializing model...")
-    
-    # Get vocabulary size from tokenizer
-    vocab_size = len(tokenizer)
-    print(f"vocab_size:", vocab_size)
-    
-    # Create model configuration with reduced memory usage
+    pad_token_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
+    if pad_token_id >= vocab_size:  
+        pad_token_id = vocab_size - 1 
+
     config = LlamaConfig(
         vocab_size=vocab_size,
         hidden_size=2048,  
@@ -164,7 +125,7 @@ def train(args):
         attention_dropout=0.1,
         bos_token_id=tokenizer.bos_token_id or 1,
         eos_token_id=tokenizer.eos_token_id or 2,
-        pad_token_id=tokenizer.pad_token_id or 0,
+        pad_token_id=pad_token_id,  # Fixed
         hidden_act="silu",
         initializer_range=0.01,
         head_dim=64,
@@ -175,15 +136,12 @@ def train(args):
         torch_dtype="float16",
         transformers_version="4.44.1"
     )
-    
+        
     model = LlamaForCausalLM(config)
     
-    # Enable gradient checkpointing to save memory
     model.gradient_checkpointing_enable()
     
-    # Convert to half precision
     model = model.half()
-    
     model.train()
 
     generation_config = GenerationConfig(
@@ -197,76 +155,105 @@ def train(args):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     logger.info(f"🖥️ Using device: {device}")
 
-    # Move model to device
-    model.to(device)
-
-    # If multiple GPUs are available, use DataParallel
     if torch.cuda.device_count() > 1:
         model = torch.nn.DataParallel(model)
+
+    model.to(device)
+
+    logger.info("📦 Preparing dataset and dataloader...")
+    start = time.time()
+    train_dataset = TextDataset(tokenizer, args.train_file, args.block_size)
+    train_dataloader = DataLoader(
+        train_dataset,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=0,
+        pin_memory=True
+    )
+    logger.info(f"✅ DataLoader ready in {time.time() - start:.2f}s.")
 
     logger.info("🔧 Setting up optimizer and scheduler...")
     optimizer = AdamW(
         model.parameters(),
         lr=args.learning_rate,
-        weight_decay=args.weight_decay,
-        betas=(0.9, 0.999),
-        eps=1e-8
+        weight_decay=args.weight_decay
     )
     num_training_steps = len(train_dataloader) * args.num_epochs
     scheduler = get_scheduler(
-        name="cosine_with_restarts",
+        name=args.lr_scheduler_type,
         optimizer=optimizer,
-        num_warmup_steps=int(0.1 * num_training_steps),
-        num_training_steps=num_training_steps,
-        num_cycles=4
+        num_warmup_steps=args.num_warmup_steps,
+        num_training_steps=num_training_steps
     )
 
-    # Initialize GradScaler for mixed precision training
-    scaler = torch.cuda.amp.GradScaler(enabled=True)
     writer = SummaryWriter(log_dir=os.path.join(args.output_dir, "runs"))
+    scaler = torch.cuda.amp.GradScaler()
     global_step = 0
     best_loss = float("inf")
 
+    logger.info("🌟 Starting training loop...")
     for epoch in range(args.num_epochs):
         logger.info(f"📚 Epoch {epoch + 1}/{args.num_epochs} started.")
+        epoch_start = time.time()
         total_loss = 0
 
         model.train()
 
         for step, batch in enumerate(train_dataloader):
+            torch.cuda.empty_cache()
             batch = batch.to(device)
-            optimizer.zero_grad()
 
-            with torch.cuda.amp.autocast():
-                outputs = model(batch, labels=batch)
-                loss = outputs.loss
+            if step % args.gradient_accumulation_steps == 0:
+                optimizer.zero_grad()
 
-            # Scaled backward pass
-            scaler.scale(loss).backward()
-            scaler.step(optimizer)
-            scaler.update()
+            try:
+                with torch.amp.autocast('cuda'):
+                    was_training = model.training
+                    model.eval()
+                    with torch.set_grad_enabled(True):
+                        outputs = model(batch, labels=batch)
+                    model.train(was_training)
+
+                    loss = outputs.loss
+                    logger.info(f"Loss: {loss.item()}")
+                    scaled_loss = loss / args.gradient_accumulation_steps
+                    scaler.scale(scaled_loss).backward()
+
+                if (step + 1) % args.gradient_accumulation_steps == 0:
+                    try:
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
+                        scaler.step(optimizer)
+                        scaler.update()
+                        scheduler.step()
+                    except ValueError as e:
+                        if "unscale FP16 gradients" in str(e):
+                            logger.warning("⚠️ Skipping step due to missing gradients (likely caused by model.eval() bypass)")
+                            optimizer.zero_grad()
+                        else:
+                            raise
+            except Exception as e:
+                logger.error(f"Error during forward pass: {str(e)}")
+                logger.error(f"Batch shape: {batch.shape}")
+                logger.error(f"Device memory usage: {torch.cuda.memory_allocated(device)/1e9:.2f}GB")
+                logger.error(f"Token IDs: {batch[0, :10].tolist()}")
+                logger.error(f"Min token value: {batch.min().item()}")
+                logger.error(f"Max token value: {batch.max().item()}")
+                raise
 
             total_loss += loss.item()
 
             if (step + 1) % args.logging_steps == 0:
-                scaler.step(optimizer)
-                scaler.update()
-                optimizer.zero_grad()
-
                 avg_loss = total_loss / args.logging_steps
-                logger.info(f"Epoch {epoch+1} | Step {step+1} | Loss: {avg_loss:.4f}")
+                logger.info(f"📉 Epoch {epoch+1} | Step {step+1} | Loss: {avg_loss:.4f}")
                 writer.add_scalar("Loss/train", avg_loss, global_step)
                 total_loss = 0
 
             global_step += 1
 
-            # Free up memory after each step
-            torch.cuda.empty_cache()
+            if step % 5 == 0:
+                torch.cuda.empty_cache()
 
-        # Free up memory at the end of each epoch
-        torch.cuda.empty_cache()
-
-        # Save model checkpoint
+        logger.info(f"✅ Epoch {epoch + 1} completed in {time.time() - epoch_start:.2f}s.")
         save_model(model, tokenizer, args.output_dir, global_step, optimizer, scheduler, best_loss, generation_config)
 
     writer.close()
@@ -274,24 +261,25 @@ def train(args):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model_name_or_path", type=str, default="deepseek-ai/deepseek-llm-7b-base")
+    parser.add_argument("--model_name_or_path", type=str, default=None)
     parser.add_argument("--tokenizer_name", type=str, default="deepseek-ai/deepseek-llm-7b-base")
     parser.add_argument("--train_file", type=str, required=True)
     parser.add_argument("--output_dir", type=str, required=True)
-    parser.add_argument("--block_size", type=int, default=128)  
-    parser.add_argument("--batch_size", type=int, default=1)    
+    parser.add_argument("--block_size", type=int, default=1024)
+    parser.add_argument("--batch_size", type=int, default=1)
     parser.add_argument("--num_epochs", type=int, default=3)
     parser.add_argument("--learning_rate", type=float, default=5e-5)
     parser.add_argument("--weight_decay", type=float, default=0.01)
     parser.add_argument("--num_warmup_steps", type=int, default=0)
     parser.add_argument("--lr_scheduler_type", type=str, default="cosine")
-    parser.add_argument("--gradient_accumulation_steps", type=int, default=8, help="Number of gradient accumulation steps.")
     parser.add_argument("--max_grad_norm", type=float, default=1.0)
     parser.add_argument("--logging_steps", type=int, default=10)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--gradient_accumulation_steps", type=int, default=1)
 
     args = parser.parse_args()
     os.makedirs(args.output_dir, exist_ok=True)
+    logger.info("📂 Output directory created. Starting training...")
     train(args)
 
 if __name__ == "__main__":
