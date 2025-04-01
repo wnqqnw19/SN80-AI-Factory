@@ -21,7 +21,7 @@ from torch.cuda.amp import GradScaler, autocast
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True,full_blocks:True"
 os.environ["CUDA_LAUNCH_BLOCKING"] = "1"
 os.environ["CUDA_VISIBLE_DEVICES"] = "0"
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:512"
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:256"
 
 # Logging config
 logging.basicConfig(
@@ -143,52 +143,86 @@ def train(args):
     logger.info(f"✅ Tokenizer loaded in {time.time() - start:.2f}s.")
 
     logger.info("🧠 Initializing model...")
-    model = LlamaForCausalLM.from_pretrained(args.model_name_or_path)
-
+    
+    # Get vocabulary size from tokenizer
+    vocab_size = len(tokenizer)
+    print(f"vocab_size:", vocab_size)
+    
+    # Create model configuration with reduced memory usage
+    config = LlamaConfig(
+        vocab_size=vocab_size,
+        hidden_size=2048,  
+        num_hidden_layers=24,  
+        num_attention_heads=16,  
+        intermediate_size=4096,  
+        max_position_embeddings=4096,
+        use_cache=False,
+        gradient_checkpointing=True,
+        model_type="llama",
+        architectures=["LlamaForCausalLM"],
+        attention_bias=False,
+        attention_dropout=0.1,
+        bos_token_id=tokenizer.bos_token_id or 1,
+        eos_token_id=tokenizer.eos_token_id or 2,
+        pad_token_id=tokenizer.pad_token_id or 0,
+        hidden_act="silu",
+        initializer_range=0.01,
+        head_dim=64,
+        pretraining_tp=1,
+        rms_norm_eps=1e-06,
+        rope_theta=10000.0,
+        tie_word_embeddings=False,
+        torch_dtype="float16",
+        transformers_version="4.44.1"
+    )
+    
+    model = LlamaForCausalLM(config)
+    
     # Enable gradient checkpointing to save memory
     model.gradient_checkpointing_enable()
-
+    
+    # Convert to half precision
+    model = model.half()
+    
     model.train()
 
     generation_config = GenerationConfig(
         bos_token_id=tokenizer.bos_token_id,
         eos_token_id=tokenizer.eos_token_id,
         pad_token_id=tokenizer.pad_token_id,
+        use_cache=False
     )
     model.generation_config = generation_config
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     logger.info(f"🖥️ Using device: {device}")
 
+    # Move model to device
     model.to(device)
 
-    logger.info("📦 Preparing dataset and dataloader...")
-    train_dataset = TextDataset(tokenizer, args.train_file, args.block_size)
-    train_dataloader = DataLoader(
-        train_dataset,
-        batch_size=args.batch_size,
-        shuffle=True,
-        num_workers=0,
-        pin_memory=True
-    )
+    # If multiple GPUs are available, use DataParallel
+    if torch.cuda.device_count() > 1:
+        model = torch.nn.DataParallel(model)
 
+    logger.info("🔧 Setting up optimizer and scheduler...")
     optimizer = AdamW(
         model.parameters(),
         lr=args.learning_rate,
-        weight_decay=args.weight_decay
+        weight_decay=args.weight_decay,
+        betas=(0.9, 0.999),
+        eps=1e-8
     )
-
     num_training_steps = len(train_dataloader) * args.num_epochs
     scheduler = get_scheduler(
-        name=args.lr_scheduler_type,
+        name="cosine_with_restarts",
         optimizer=optimizer,
-        num_warmup_steps=args.num_warmup_steps,
-        num_training_steps=num_training_steps
+        num_warmup_steps=int(0.1 * num_training_steps),
+        num_training_steps=num_training_steps,
+        num_cycles=4
     )
 
-    # Use mixed precision training
-    scaler = GradScaler()
-
+    # Initialize GradScaler for mixed precision training
+    scaler = torch.cuda.amp.GradScaler(enabled=True)
     writer = SummaryWriter(log_dir=os.path.join(args.output_dir, "runs"))
     global_step = 0
     best_loss = float("inf")
@@ -203,7 +237,7 @@ def train(args):
             batch = batch.to(device)
             optimizer.zero_grad()
 
-            with autocast():
+            with torch.cuda.amp.autocast():
                 outputs = model(batch, labels=batch)
                 loss = outputs.loss
 
@@ -215,6 +249,10 @@ def train(args):
             total_loss += loss.item()
 
             if (step + 1) % args.logging_steps == 0:
+                scaler.step(optimizer)
+                scaler.update()
+                optimizer.zero_grad()
+
                 avg_loss = total_loss / args.logging_steps
                 logger.info(f"Epoch {epoch+1} | Step {step+1} | Loss: {avg_loss:.4f}")
                 writer.add_scalar("Loss/train", avg_loss, global_step)
@@ -222,7 +260,10 @@ def train(args):
 
             global_step += 1
 
-        # Free up memory
+            # Free up memory after each step
+            torch.cuda.empty_cache()
+
+        # Free up memory at the end of each epoch
         torch.cuda.empty_cache()
 
         # Save model checkpoint
