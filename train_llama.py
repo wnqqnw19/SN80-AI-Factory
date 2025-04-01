@@ -17,9 +17,6 @@ from transformers import (
 from datasets import load_dataset
 from torch.utils.tensorboard import SummaryWriter
 
-from models.deepseek.modeling_deepseek import DeepseekV3ForCausalLM
-from models.deepseek.configuration_deepseek import DeepseekV3Config
-
 # Logging config
 logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(message)s",
@@ -73,8 +70,8 @@ def save_model(model, tokenizer, output_dir, step, optimizer, scheduler, best_lo
     
     # Save model configuration with additional metadata
     config = model_to_save.config
-    config.architectures = ["DeepseekV3ForCausalLM"]
-    config.model_type = "gpt2"
+    config.architectures = ["LlamaForCausalLM"]
+    config.model_type = "llama"
     config.save_pretrained(output_dir)
     
     # Save training state
@@ -112,10 +109,10 @@ def train(args):
 
     config = LlamaConfig(
         vocab_size=vocab_size,
-        hidden_size=2048,  
+        hidden_size=1024,  
         num_hidden_layers=24,  
         num_attention_heads=16,  
-        intermediate_size=4096,  
+        intermediate_size=2048,  
         max_position_embeddings=4096,
         use_cache=False,
         gradient_checkpointing=True,
@@ -125,20 +122,19 @@ def train(args):
         attention_dropout=0.1,
         bos_token_id=tokenizer.bos_token_id or 1,
         eos_token_id=tokenizer.eos_token_id or 2,
-        pad_token_id=pad_token_id,  # Fixed
+        pad_token_id=pad_token_id,
         hidden_act="silu",
-        initializer_range=0.01,
+        initializer_range=0.02,
         head_dim=64,
         pretraining_tp=1,
         rms_norm_eps=1e-06,
         rope_theta=10000.0,
         tie_word_embeddings=False,
-        torch_dtype="float16",
+        torch_dtype="float32",
         transformers_version="4.44.1"
     )
         
     model = LlamaForCausalLM(config)
-    
     model.gradient_checkpointing_enable()
     
     model = model.half()
@@ -228,9 +224,7 @@ def train(args):
                     except ValueError as e:
                         if "unscale FP16 gradients" in str(e):
                             logger.warning("⚠️ Skipping step due to missing gradients (likely caused by model.eval() bypass)")
-                            optimizer.zero_grad()
-                        else:
-                            raise
+
             except Exception as e:
                 logger.error(f"Error during forward pass: {str(e)}")
                 logger.error(f"Batch shape: {batch.shape}")
@@ -246,6 +240,7 @@ def train(args):
                 avg_loss = total_loss / args.logging_steps
                 logger.info(f"📉 Epoch {epoch+1} | Step {step+1} | Loss: {avg_loss:.4f}")
                 writer.add_scalar("Loss/train", avg_loss, global_step)
+                writer.flush()  # Ensure data is written immediately
                 total_loss = 0
 
             global_step += 1
@@ -255,6 +250,7 @@ def train(args):
 
         logger.info(f"✅ Epoch {epoch + 1} completed in {time.time() - epoch_start:.2f}s.")
         save_model(model, tokenizer, args.output_dir, global_step, optimizer, scheduler, best_loss, generation_config)
+        writer.flush()  # Flush at end of each epoch
 
     writer.close()
     logger.info("🎉 Training finished. TensorBoard writer closed.")
@@ -262,7 +258,7 @@ def train(args):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model_name_or_path", type=str, default=None)
-    parser.add_argument("--tokenizer_name", type=str, default="deepseek-ai/deepseek-llm-7b-base")
+    parser.add_argument("--tokenizer_name", type=str, default="meta-llama/Llama-2-7b-hf")
     parser.add_argument("--train_file", type=str, required=True)
     parser.add_argument("--output_dir", type=str, required=True)
     parser.add_argument("--block_size", type=int, default=1024)
@@ -284,3 +280,17 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+# How to run this script:
+
+#python train.py \
+    # --train_file ai-factory/red_pajama_subset_arxiv_subset \
+    # --output_dir ./llama_model_output \
+    # --tokenizer_name meta-llama/Llama-2-7b-hf \
+    # --block_size 1024 \
+    # --batch_size 1 \
+    # --num_epochs 10 \
+    # --learning_rate 1e-4 \
+    # --weight_decay 0.1 \
+    # --gradient_accumulation_steps 4 \
+    # --num_warmup_steps 500
