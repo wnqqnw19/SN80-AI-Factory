@@ -1,0 +1,4 @@
+
+# To run this script:
+
+torchrun --nproc_per_node=8 deepseek_train.py --model_name_or_path deepseek-ai/deepseek-llm-7b-base --train_file ai-factory/red_pajama_subset_arxiv_subset --output_dir output --tokenizer_name deepseek-ai/deepseek-llm-7b-base --num_epochs 3 --batch_size 1 --gradient_accumulation_steps 4 --learning_rate 5e-5 --block_size 128

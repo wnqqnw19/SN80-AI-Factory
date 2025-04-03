@@ -98,21 +98,23 @@ def train(args):
     logger.info("🔤 Loading tokenizer...")
     start = time.time()
     tokenizer = AutoTokenizer.from_pretrained(args.tokenizer_name)
+    print(f"tokenize:", tokenizer)
     vocab_size = tokenizer.vocab_size
     logger.info(f"Tokenizer vocabulary size: {vocab_size}")
     logger.info(f"✅ Tokenizer loaded in {time.time() - start:.2f}s.")
 
     logger.info("🧠 Initializing model...")
+    print(f"pad_token_id:", tokenizer.pad_token)
     pad_token_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
     if pad_token_id >= vocab_size:  
         pad_token_id = vocab_size - 1 
 
     config = LlamaConfig(
         vocab_size=vocab_size,
-        hidden_size=1024,  
+        hidden_size=2048,  
         num_hidden_layers=24,  
         num_attention_heads=16,  
-        intermediate_size=2048,  
+        intermediate_size=6400,  
         max_position_embeddings=4096,
         use_cache=False,
         gradient_checkpointing=True,
@@ -130,14 +132,14 @@ def train(args):
         rms_norm_eps=1e-06,
         rope_theta=10000.0,
         tie_word_embeddings=False,
-        torch_dtype="float32",
+        torch_dtype="bfloat16",
         transformers_version="4.44.1"
     )
         
     model = LlamaForCausalLM(config)
+    model = model.to(torch.bfloat16)
     model.gradient_checkpointing_enable()
-    
-    model = model.half()
+    model = model.half()    
     model.train()
 
     generation_config = GenerationConfig(
@@ -204,11 +206,9 @@ def train(args):
 
             try:
                 with torch.amp.autocast('cuda'):
-                    was_training = model.training
-                    model.eval()
-                    with torch.set_grad_enabled(True):
-                        outputs = model(batch, labels=batch)
-                    model.train(was_training)
+                    # Ensure model is in training mode
+                    model.train()
+                    outputs = model(batch, labels=batch)
 
                     loss = outputs.loss
                     logger.info(f"Loss: {loss.item()}")
@@ -223,7 +223,9 @@ def train(args):
                         scheduler.step()
                     except ValueError as e:
                         if "unscale FP16 gradients" in str(e):
-                            logger.warning("⚠️ Skipping step due to missing gradients (likely caused by model.eval() bypass)")
+                            logger.warning("⚠️ Skipping step due to missing gradients")
+                        else:
+                            raise
 
             except Exception as e:
                 logger.error(f"Error during forward pass: {str(e)}")
@@ -280,17 +282,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-# How to run this script:
-
-#python train.py \
-    # --train_file ai-factory/red_pajama_subset_arxiv_subset \
-    # --output_dir ./llama_model_output \
-    # --tokenizer_name meta-llama/Llama-2-7b-hf \
-    # --block_size 1024 \
-    # --batch_size 1 \
-    # --num_epochs 10 \
-    # --learning_rate 1e-4 \
-    # --weight_decay 0.1 \
-    # --gradient_accumulation_steps 4 \
-    # --num_warmup_steps 500

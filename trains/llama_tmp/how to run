@@ -1,0 +1,11 @@
+python train.py \
+  --train_file ai-factory/red_pajama_subset_arxiv_subset \
+  --output_dir ./llama_model_output \
+  --tokenizer_name meta-llama/Llama-2-7b-hf \
+  --block_size 1024 \
+  --batch_size 1 \
+  --num_epochs 10 \
+  --learning_rate 1e-4 \
+  --weight_decay 0.1 \
+  --gradient_accumulation_steps 4 \
+  --num_warmup_steps 500
